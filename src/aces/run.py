@@ -139,7 +139,9 @@ def main(cfg: DictConfig) -> None:  # pragma: no cover
     if isinstance(task_cfg, RelationalTaskConfig):
         if cfg.data.standard.lower() != "meds":
             raise ValueError("Relational event queries currently require MEDS input")
-        result = extract(task_cfg, pl.scan_parquet(cfg.data.path))
+        result = extract(
+            task_cfg, pl.scan_parquet(cfg.data.path), include_audit=bool(cfg.get("audit_filepath"))
+        )
     else:
         predicates_df = predicates.get_predicates_df(task_cfg, cfg.data)
         result = query.query(task_cfg, predicates_df)

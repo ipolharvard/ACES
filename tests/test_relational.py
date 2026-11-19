@@ -146,8 +146,9 @@ def test_event_sets_can_pair_composite_identity_and_filter_zero_duration():
     assert result["index_timestamp"].to_list() == [START + timedelta(hours=1)]
 
 
-def test_empty_cohort_has_typed_label_schema():
-    result = extract(config(include="False"), frame([(1, 0, "ED", None, 501)]))
+@pytest.mark.parametrize("include_audit", [False, True])
+def test_empty_cohort_has_typed_label_schema(include_audit):
+    result = extract(config(include="False"), frame([(1, 0, "ED", None, 501)]), include_audit=include_audit)
     assert result.is_empty()
     assert result.schema["label"] == pl.Boolean
     assert result.schema["index_timestamp"] == pl.Datetime("us")
@@ -269,7 +270,8 @@ def test_relation_dependencies_accept_equivalent_expression_spacing(reference, f
 
 
 @pytest.mark.parametrize("shared_directory", [False, True])
-def test_relational_run_creates_audit_output_directory(tmp_path, shared_directory):
+@pytest.mark.parametrize("write_audit", [False, True])
+def test_relational_run_creates_audit_output_directory(tmp_path, shared_directory, write_audit):
     data_path = tmp_path / "events.parquet"
     frame([(1, 0, "ED", 101, 501)]).write_parquet(data_path)
     config_path = tmp_path / "task.yaml"
@@ -288,16 +290,289 @@ def test_relational_run_creates_audit_output_directory(tmp_path, shared_director
                 f"config_path={config_path}",
                 "data.standard=meds",
                 f"data.path={data_path}",
-                f"audit_filepath={audit_path}",
+                f"audit_filepath={audit_path if write_audit else 'null'}",
                 f"output_filepath={output_path}",
             ],
         )
     main.__wrapped__(cfg)
-    audit = pl.read_parquet(audit_path)
     labels = pl.read_parquet(output_path)
-    assert audit["label"].to_list() == labels["boolean_value"].to_list() == [True]
-    assert "trigger_data" in audit.columns
+    assert labels["boolean_value"].to_list() == [True]
     assert "trigger_data" not in labels.columns
-    assert audit["prediction_time"].to_list() == [START + timedelta(hours=1)]
     assert labels["prediction_time"].to_list() == [START]
-    assert audit["boolean_value"].to_list() == [False]
+    if write_audit:
+        audit = pl.read_parquet(audit_path)
+        assert audit["label"].to_list() == [True]
+        assert "trigger_data" in audit.columns
+        assert audit["prediction_time"].to_list() == [START + timedelta(hours=1)]
+        assert audit["boolean_value"].to_list() == [False]
+    else:
+        assert not audit_path.exists()
+
+
+@pytest.mark.parametrize("selection", ["first", "last"])
+@pytest.mark.parametrize(
+    "condition, accepts",
+    [
+        ("event.time > trigger.time", lambda e, t: e > t),
+        ("event.time >= trigger.time", lambda e, t: e >= t),
+        ("event.time < trigger.time", lambda e, t: e < t),
+        ("event.time <= trigger.time", lambda e, t: e <= t),
+        ("event.time == trigger.time", lambda e, t: e == t),
+        ("trigger.time < event.time", lambda e, t: e > t),
+        (
+            "trigger.time <= event.time <= trigger.time + duration('2h')",
+            lambda e, t: t <= e <= t + timedelta(hours=2),
+        ),
+        (
+            "event.time > trigger.time and event.time < trigger.time + duration('2h')",
+            lambda e, t: t < e < t + timedelta(hours=2),
+        ),
+    ],
+)
+def test_temporal_selection_matches_exhaustive_reference(selection, condition, accepts):
+    rows = [
+        (subject, hour, code, episode, None)
+        for subject in [1, 2]
+        for hour in [3, 0, 2, 2, 1, 4]
+        for code in ["ED", "ADM"]
+        for episode in [None, 100, 200]
+    ]
+    data = frame(rows)
+    cfg = config(
+        relations={
+            "chosen": {
+                "predicate": "adm",
+                "match": ["hospitalization"],
+                "where": condition,
+                "select": selection,
+            }
+        },
+        label="is_not_null(chosen.time)",
+        output={"chosen_id": "chosen._event_id"},
+    )
+    actual = extract(cfg, data)
+    expected = {}
+    for i, (subject, hour, code, episode, _) in enumerate(rows):
+        if code != "ED":
+            continue
+        candidates = [
+            (h, j)
+            for j, (s, h, c, ep, _) in enumerate(rows)
+            if c == "ADM"
+            and s == subject
+            and ep == episode
+            and ep is not None
+            and accepts(START + timedelta(hours=h), START + timedelta(hours=hour))
+        ]
+        ordered = sorted(candidates)
+        expected[i] = ordered[0 if selection == "first" else -1][1] if ordered else None
+    assert dict(zip(actual["trigger_event_id"], actual["chosen_id"], strict=True)) == expected
+
+
+def test_temporal_relation_with_null_previous_bound_keeps_unmatched_trigger():
+    data = frame([(1, 0, "ED", 100, None), (1, 1, "ADM", 100, None), (2, 0, "ED", 200, None)])
+    cfg = config(
+        relations={
+            "admission": {"predicate": "adm", "where": "event.time > trigger.time"},
+            "discharge": {"predicate": "dc", "where": "event.time > admission.time"},
+        },
+        label="is_not_null(discharge.time)",
+    )
+    assert extract(cfg, data)["label"].to_list() == [False, False]
+
+
+def test_query_state_releases_without_cyclic_garbage_collection(monkeypatch):
+    import gc
+    import weakref
+
+    import aces.relational as relational
+
+    refs = []
+    initialize = relational._Query.__init__
+
+    def track(self, *args):
+        initialize(self, *args)
+        refs.append(weakref.ref(self))
+        refs.append(weakref.ref(self.events))
+
+    monkeypatch.setattr(relational._Query, "__init__", track)
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        data = frame([(1, 0, "ED", 101, 501), (1, 1, "ADM", 101, None)])
+        for _ in range(3):
+            extract(
+                config(relations={"adm": {"predicate": "adm", "where": "event.time > trigger.time"}}), data
+            )
+            assert all(ref() is None for ref in refs)
+    finally:
+        if enabled:
+            gc.enable()
+
+
+@pytest.mark.parametrize("selection, expected", [("first", 2), ("last", 3)])
+@pytest.mark.parametrize(
+    "candidate_condition",
+    ["event.numeric_value > 1", "event.numeric_value > 1 or event.code == 'OTHER'"],
+)
+def test_temporal_candidate_filters_precede_tie_selection(selection, expected, candidate_condition):
+    data = frame(
+        [
+            (1, 0, "ED", 101, 501),
+            (1, 1, "ADM", 101, 501),
+            (1, 1, "ADM", 101, 501),
+            (1, 2, "ADM", 101, 501),
+            (1, 2, "ADM", 101, 501),
+        ]
+    ).with_columns(pl.Series("numeric_value", [None, 0.0, 2.0, 3.0, None]))
+    cfg = config(
+        relations={
+            "chosen": {
+                "predicate": "adm",
+                "select": selection,
+                "where": (
+                    f"trigger.time < event.time < trigger.time + duration('3h') and ({candidate_condition})"
+                ),
+            }
+        },
+        output={"chosen_id": "chosen._event_id"},
+    )
+    assert extract(cfg, data)["chosen_id"].to_list() == [expected]
+
+
+def test_reachable_event_filter_preserves_identity_and_audit_schema():
+    data = frame([(1, 0, "OTHER", 100, 1), (1, 1, "ED", 101, 2), (1, 2, "ADM", 101, 2)])
+    cfg = config(trigger="selected", label="True")
+    cfg.definitions["event_sets"]["selected"] = {"trigger": "ed"}
+    cfg.definitions["event_sets"]["unused"] = {"trigger": "undefined"}
+    result = extract(cfg, data)
+    assert result["trigger_event_id"].to_list() == [1]
+    assert result["trigger_data"].to_list() == [
+        {
+            "_event_id": 1,
+            "code": "ED",
+            "hadm_id": 101,
+            "stay_id": 2,
+            "subject_id": 1,
+            "time": START + timedelta(hours=1),
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "include, expected",
+    [
+        ("is_not_null(trigger.hadm_id) and is_not_null(admission.time)", [1]),
+        ("is_null(trigger.hadm_id) or is_not_null(admission.time)", [0, 1]),
+        ("trigger.hadm_id > 0 and is_null(admission.time)", [2]),
+    ],
+)
+def test_early_eligibility_preserves_null_and_disjunction_semantics(include, expected):
+    data = frame(
+        [
+            (1, 0, "ED", None, 501),
+            (2, 0, "ED", 101, 502),
+            (3, 0, "ED", 102, 503),
+            (2, 1, "ADM", 101, 502),
+        ]
+    )
+    cfg = config(
+        include=include,
+        relations={
+            "admission": {
+                "predicate": "adm",
+                "where": "event.time > trigger.time",
+            }
+        },
+    )
+    assert extract(cfg, data)["trigger_event_id"].to_list() == expected
+
+
+def test_early_eligibility_still_validates_unknown_fields_for_empty_cohort():
+    cfg = config(include="False and missing.time > trigger.time")
+    with pytest.raises(ValueError, match="Unknown event field"):
+        extract(cfg, frame([(1, 0, "ED", 101, 501)]))
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_label_only_matches_audit_labels(nested):
+    from polars.testing import assert_frame_equal
+
+    data = frame([(1, 0, "ED", 101, 501), (1, 1, "ADM", 101, 501)]).with_columns(
+        pl.lit("audit payload").alias("text_value")
+    )
+    cfg = config(
+        relations={"admission": {"predicate": "adm", "match": ["hospitalization"]}},
+        output={"payload": "trigger.text_value", "prediction_time": "admission.time"},
+        label="is_not_null(admission.time)",
+    )
+    if nested:
+        cfg.definitions["event_sets"]["selected"] = {
+            "trigger": "ed",
+            "distinct_by": ["stay_id"],
+            "include": "trigger.stay_id > 0",
+        }
+        cfg.task["trigger"] = "selected"
+    expected = extract(cfg, data).select("subject_id", "index_timestamp", "label")
+    assert_frame_equal(extract(cfg, data, include_audit=False), expected)
+
+
+def test_label_only_validates_unused_audit_output():
+    cfg = config(output={"payload": "trigger.missing"})
+    with pytest.raises(ValueError, match="Unknown event field"):
+        extract(cfg, frame([(1, 0, "ED", 101, 501)]), include_audit=False)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("composite", [False, True])
+def test_label_only_preserves_physical_fields_and_mapped_identity_keys(nested, composite):
+    from polars.testing import assert_frame_equal
+
+    data = frame(
+        [
+            (1, 0, "ED", 2, 20),
+            (1, 0, "ED", 3, 30),
+            (1, 1, "ADM", 99, 99),
+            (1, 2, "ADM", 2, 20),
+            (1, 2, "ADM", 3, 30),
+        ]
+    ).with_columns(pl.Series("hospitalization", [1, 1, 1, 7, 7]))
+    cfg = config(
+        distinct_by=["hospitalization"],
+        relations={
+            "admission": {
+                "predicate": "adm",
+                "match": ["hospitalization"],
+                "where": "event.hospitalization == 7",
+            }
+        },
+        label="trigger.hospitalization == 1 and admission.hospitalization == 7",
+    )
+    if composite:
+        cfg.definitions["identifiers"]["hospitalization"] = ["hadm_id", "stay_id"]
+    # An unused definition can retain a physical column that shadows a role alias
+    # in the audit schema. Label-only projection must preserve that resolution.
+    cfg.definitions["predicates"]["unused"] = {"code": "OTHER", "hospitalization": 1}
+    if nested:
+        cfg.definitions["event_sets"]["selected"] = {
+            "trigger": "ed",
+            "distinct_by": ["hospitalization"],
+            "include": "trigger.hospitalization == 1",
+        }
+        cfg.task["trigger"] = "selected"
+    expected = extract(cfg, data).select("subject_id", "index_timestamp", "label")
+    assert expected["label"].to_list() == [True, True]
+    assert_frame_equal(extract(cfg, data, include_audit=False), expected)
+
+
+@pytest.mark.parametrize("retain_physical", [False, True])
+def test_label_only_resolves_role_aliases_against_audit_schema(retain_physical):
+    from polars.testing import assert_frame_equal
+
+    data = frame([(1, 0, "ED", 2, 20)]).with_columns(pl.lit(1).alias("hospitalization"))
+    cfg = config(label="trigger.hospitalization == 1")
+    if retain_physical:
+        cfg.definitions["predicates"]["unused"] = {"code": "OTHER", "hospitalization": 1}
+    expected = extract(cfg, data).select("subject_id", "index_timestamp", "label")
+    assert expected["label"].to_list() == [retain_physical]
+    assert_frame_equal(extract(cfg, data, include_audit=False), expected)

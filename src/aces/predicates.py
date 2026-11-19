@@ -249,14 +249,30 @@ def generate_plain_predicates_from_meds(
     """
 
     logger.info("Loading MEDS data...")
-    data = pl.read_parquet(data_path, use_pyarrow=True).rename({"time": "timestamp"})
+    data = pl.scan_parquet(data_path).rename({"time": "timestamp"})
 
     # generate plain predicate columns
     logger.info("Generating plain predicate columns...")
+    if predicates:
+        data = data.with_columns(pl.col("code").cast(pl.String))
+    # Batch independent expressions. Retain sequential evaluation when a predicate
+    # deliberately consumes a column produced/overwritten by an earlier predicate.
+    batch = []
+    batch_names = set()
     for name, plain_predicate in predicates.items():
-        data = data.with_columns(data["code"].cast(pl.String).alias("code"))  # may remove after MEDS v0.3
-        data = data.with_columns(plain_predicate.MEDS_eval_expr().cast(PRED_CNT_TYPE).alias(name))
-        logger.info(f"Added predicate column '{name}'.")
+        expr = plain_predicate.MEDS_eval_expr().cast(PRED_CNT_TYPE).alias(name)
+        if "code" in predicates:
+            # Legacy configurations can overwrite code itself. They require its
+            # original per-predicate string cast and sequential semantics.
+            data = data.with_columns(pl.col("code").cast(pl.String)).with_columns(expr)
+            continue
+        if set(expr.meta.root_names()) & batch_names:
+            data = data.with_columns(batch)
+            batch, batch_names = [], set()
+        batch.append(expr)
+        batch_names.add(name)
+    if batch:
+        data = data.with_columns(batch)
 
     # clean up predicates_df
     logger.info("Cleaning up predicates dataframe...")
@@ -265,6 +281,7 @@ def generate_plain_predicates_from_meds(
         data.select(["subject_id", "timestamp", *predicate_cols])
         .group_by(["subject_id", "timestamp"], maintain_order=True)
         .agg(*(pl.col(c).sum().cast(PRED_CNT_TYPE).alias(c) for c in predicate_cols))
+        .collect()
     )
 
 

@@ -624,3 +624,50 @@ def test_meds_window_storage():
         except AssertionError as e:
             logger.error(f"{stderr}\n{stdout}")
             raise AssertionError(f"Error running task '{task}': {e}") from e
+
+
+def test_lazy_plain_predicates_preserve_nulls_counts_and_sequential_dependencies(tmp_path):
+    from aces.config import PlainPredicateConfig
+    from aces.predicates import generate_plain_predicates_from_meds
+
+    path = tmp_path / "events.parquet"
+    data = pl.DataFrame(
+        {
+            "subject_id": [1, 1, 1, 2],
+            "time": [None, None, None, None],
+            "code": ["LAB", "LAB", "OTHER", "LAB"],
+            "numeric_value": [2.0, None, 3.0, 0.0],
+            "unused_payload": ["ignored"] * 4,
+        }
+    ).with_columns(pl.col("time").cast(pl.Datetime("us")))
+    data.write_parquet(path)
+    predicates = {
+        "positive": PlainPredicateConfig("LAB", value_min=1),
+        "dependent": PlainPredicateConfig("LAB", other_cols={"positive": 1}),
+        "missing": PlainPredicateConfig("LAB", other_cols={"numeric_value": None}),
+    }
+    result = generate_plain_predicates_from_meds(path, predicates)
+    assert result.to_dict(as_series=False) == {
+        "subject_id": [1, 2],
+        "timestamp": [None, None],
+        "positive": [1, 0],
+        "dependent": [1, 0],
+        "missing": [1, 0],
+    }
+
+
+def test_lazy_plain_predicates_preserve_code_overwrite(tmp_path):
+    from aces.config import PlainPredicateConfig
+    from aces.predicates import generate_plain_predicates_from_meds
+
+    path = tmp_path / "events.parquet"
+    pl.DataFrame({"subject_id": [1], "time": [None], "code": ["LAB"]}).write_parquet(path)
+    result = generate_plain_predicates_from_meds(
+        path,
+        {
+            "after": PlainPredicateConfig("LAB"),
+            "code": PlainPredicateConfig("LAB"),
+        },
+    )
+    assert result["code"].to_list() == [1]
+    assert result["after"].to_list() == [1]

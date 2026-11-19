@@ -35,6 +35,18 @@ the task with `TaskExtractorConfig.load`. The MEDS CLI writes `subject_id`, `pre
 and `boolean_value`. Set `audit_filepath` to preserve linked fields before label-schema
 alignment. Input shards must contain complete subject histories within a fold.
 
+For label-only Python extraction, use `extract(config, lazy_meds_frame, include_audit=False)`.
+This returns `subject_id`, `index_timestamp`, and `label`, with the same ordering and values
+as the full result. The CLI uses this projection when `audit_filepath` is unset; the default
+Python API continues to return audit metadata. Custom output expressions are still validated.
+
+The engine filters unused events before materializing histories and applies eligibility
+conjunctions as soon as their referenced events are available. Supported nearest-event time
+conditions use as-of joins, including candidate-only filters such as
+`event.time > trigger.time and event.numeric_value > 0`. More general conditions retain the
+general join implementation and can require substantially more memory. These optimizations
+preserve original event IDs, timestamp tie ordering, and null semantics.
+
 `identifiers` maps logical roles to physical columns, or lists of columns for composite
 keys. `match` joins those keys and subject identity against the trigger. Null identifiers do
 not match. `where` filters candidate events and may reference `event`, `trigger`, and previously

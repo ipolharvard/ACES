@@ -156,12 +156,15 @@ class RelationalTaskConfig:
         return cls(definitions, data)
 
 
-def extract(cfg: RelationalTaskConfig, source: pl.LazyFrame | pl.DataFrame) -> pl.DataFrame:
+def extract(
+    cfg: RelationalTaskConfig, source: pl.LazyFrame | pl.DataFrame, *, include_audit: bool = True
+) -> pl.DataFrame:
     """Extract labels with episode identity, temporal links, and explicit censoring.
 
     Matching is always subject-local and null identifiers never match. Each relation selects one first/last
     event, leaving missing links null. All temporal and eligibility policies are expressions in the
-    configuration.
+    configuration. Set include_audit=False for only the three canonical label columns; the default retains the
+    public audit schema and custom outputs.
     """
     source = source.lazy()
     schema = source.collect_schema()
@@ -207,32 +210,280 @@ def extract(cfg: RelationalTaskConfig, source: pl.LazyFrame | pl.DataFrame) -> p
         .select("_event_id", *sorted(fields & set(schema.names())))
         .with_columns(pl.col("time").cast(pl.Datetime("us")))
     )
-    # Collect once after projection/filtering. Subsequent queries retain a lazy plan.
-    events = source.filter(pl.col("time").is_not_null()).collect().lazy()
-    names = events.collect_schema().names()
-    roles = cfg.definitions["identifiers"]
-    cache = {}
+    if not include_audit:
+        # Validate custom outputs against the complete audit schema without loading
+        # their columns. They must remain valid even when the CLI only writes labels.
+        full_schema = source.collect_schema()
+        output_schema = {}
+        for prefix in ["trigger", *cfg.task.get("relations", {})]:
+            output_schema.update({f"{prefix}__{name}": dtype for name, dtype in full_schema.items()})
+            for role, raw in cfg.definitions["identifiers"].items():
+                if isinstance(raw, str) and raw in full_schema and role not in full_schema:
+                    output_schema[f"{prefix}__{role}"] = full_schema[raw]
+        checks = [
+            expression(value, set(output_schema)).alias(key)
+            for key, value in cfg.task.get("output", {}).items()
+        ]
+        pl.LazyFrame(schema=output_schema).select(checks).collect_schema()
+        fields = _label_fields(cfg, source)
+        source = source.select("_event_id", *sorted(fields & set(schema.names())))
+    # Retain only events consumed by reachable queries. Assign row IDs above this
+    # filter so audit identity and first/last tie breaking retain source positions.
+    query = _Query(cfg, source)
+    predicates = _required_event_predicates(cfg)
+    event_filter = pl.any_horizontal([query.predicate(name) for name in predicates])
+    query.events = source.filter(pl.col("time").is_not_null() & event_filter).collect().lazy()
+
+    result = query.query(cfg.task)
+    fields = set(result.collect_schema().names())
+    output = {
+        "subject_id": pl.col("subject_id").cast(pl.Int64),
+        "index_timestamp": expression(cfg.task["index_timestamp"], fields).cast(pl.Datetime("us")),
+        "label": expression(cfg.task["label"], fields).fill_null(False).cast(pl.Boolean),
+        "trigger_event_id": pl.col("trigger___event_id").cast(pl.Int64),
+    }
+    if include_audit:
+        output.update(
+            trigger_time=pl.col("trigger__time"),
+            trigger_data=pl.struct(pl.col(f"trigger__{field}").alias(field) for field in query.names),
+        )
+        output.update({key: expression(value, fields) for key, value in cfg.task.get("output", {}).items()})
+    if set(cfg.task.get("output", {})) & {
+        "subject_id",
+        "index_timestamp",
+        "label",
+        "trigger_event_id",
+        "trigger_time",
+        "trigger_data",
+    }:
+        raise ValueError("Output cannot replace reserved label columns")
+    result = result.select(value.alias(key) for key, value in output.items()).sort(
+        ["subject_id", "index_timestamp", "trigger_event_id"]
+    )
+    if not include_audit:
+        result = result.select("subject_id", "index_timestamp", "label")
+    result = result.collect()
+    if result["index_timestamp"].null_count():
+        raise ValueError("Prediction timestamps must not be null")
+    return result
+
+
+def _label_fields(cfg, source):
+    """Resolve columns consumed by labels, matching, and event-set membership."""
+    fields = {"subject_id", "time", "code"}
+    query = _Query(cfg, source)
+    for name in _required_event_predicates(cfg):
+        fields.update(query.predicate(name).meta.root_names())
+    specs = [cfg.task]
+    visited = set()
+    for spec in specs:
+        roles = list(spec.get("distinct_by", []))
+        expressions = [spec.get("include", "True")]
+        names = [spec["trigger"]]
+        for link in spec.get("relations", {}).values():
+            names.append(link["predicate"])
+            roles.extend(link.get("match", []))
+            expressions.append(link.get("where", "True"))
+        if spec is cfg.task:
+            expressions.extend([spec["label"], spec["index_timestamp"]])
+        # Match/distinct keys always resolve identifier roles to their mapped
+        # columns, even when a physical column has the same name as the role.
+        for role in roles:
+            raw = cfg.definitions["identifiers"].get(role, role)
+            fields.update(raw if isinstance(raw, list) else [raw])
+        for value in expressions:
+            for node in ast.walk(ast.parse(value, mode="eval")):
+                if isinstance(node, ast.Attribute):
+                    # Expressions follow _Query.alias: existing physical fields
+                    # take precedence over aliases synthesized from identifiers.
+                    if node.attr in query.names:
+                        fields.add(node.attr)
+                    else:
+                        raw = cfg.definitions["identifiers"].get(node.attr, node.attr)
+                        fields.update(raw if isinstance(raw, list) else [raw])
+        for name in names:
+            if name in cfg.definitions["event_sets"] and name not in visited:
+                visited.add(name)
+                specs.append(cfg.definitions["event_sets"][name])
+    return fields
+
+
+def _required_event_predicates(cfg):
+    """Resolve event-set dependencies without reading event data."""
+    predicates = set()
+    visited = set()
     building = set()
 
-    def role_columns(role):
-        columns = roles.get(role, role)
+    def visit(name):
+        if name in building:
+            raise ValueError(f"Cyclic event-set dependency: {name}")
+        if name in visited:
+            return
+        visited.add(name)
+        if name not in cfg.definitions["event_sets"]:
+            predicates.add(name)
+            return
+        building.add(name)
+        spec = cfg.definitions["event_sets"][name]
+        visit(spec["trigger"])
+        for link in spec.get("relations", {}).values():
+            visit(link["predicate"])
+        building.remove(name)
+
+    visit(cfg.task["trigger"])
+    for link in cfg.task.get("relations", {}).values():
+        visit(link["predicate"])
+    return sorted(predicates)
+
+
+def _conjuncts(node):
+    """Split only conjunctions; disjunctions and null semantics remain intact."""
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+        return [term for value in node.values for term in _conjuncts(value)]
+    if isinstance(node, ast.Compare) and len(node.ops) > 1:
+        values = [node.left, *node.comparators]
+        return [
+            ast.Compare(left=a, ops=[op], comparators=[b])
+            for a, op, b in zip(values[:-1], node.ops, values[1:], strict=True)
+        ]
+    return [node]
+
+
+def _references(node):
+    return {
+        n.value.id for n in ast.walk(node) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+    }
+
+
+def _filter_available(frame, terms, available):
+    """Apply eligibility conjuncts as soon as their event aliases are bound."""
+    ready = [term for term in terms if _references(term) <= available]
+    pending = [term for term in terms if not _references(term) <= available]
+    if ready:
+        columns = set(frame.collect_schema().names())
+        frame = frame.filter(
+            pl.all_horizontal([expression(ast.unparse(term), columns) for term in ready]).fill_null(False)
+        )
+    return frame, pending
+
+
+def _asof_relation(anchor, candidates, left_keys, right_keys, condition, selection):
+    """Select nearest temporal links without a patient-history Cartesian product.
+
+    Optimize a single driving time bound plus opposite bounds/anchor-only conditions. Other predicates retain
+    the general relational implementation. Timestamp ties use original event order, exactly like the general
+    sort-and-first/last selection.
+    """
+
+    def event_time(node):
+        return (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "event"
+            and node.attr == "time"
+        )
+
+    driving = []
+    candidate_filters = []
+    forward = selection == "first"
+    for term in _conjuncts(ast.parse(condition, mode="eval").body):
+        references = _references(term)
+        if references <= {"event"}:
+            candidate_filters.append(expression(ast.unparse(term), set(candidates.collect_schema().names())))
+            continue
+        if "event" not in references:
+            continue
+        if not isinstance(term, ast.Compare) or len(term.ops) != 1:
+            return None
+        left, right, op = term.left, term.comparators[0], type(term.ops[0])
+        if event_time(right):
+            left, right = right, left
+            op = {
+                ast.Gt: ast.Lt,
+                ast.GtE: ast.LtE,
+                ast.Lt: ast.Gt,
+                ast.LtE: ast.GtE,
+                ast.Eq: ast.Eq,
+            }.get(op)
+        if not event_time(left) or "event" in _references(right):
+            return None
+        if op not in {ast.Gt, ast.GtE, ast.Lt, ast.LtE, ast.Eq}:
+            return None
+        if op == ast.Eq or op in ({ast.Gt, ast.GtE} if forward else {ast.Lt, ast.LtE}):
+            driving.append((right, op))
+    if len(driving) != 1:
+        return None
+    bound, op = driving[0]
+    # Validate the complete expression even if inputs contain no matching events.
+    columns = set(anchor.collect_schema().names()) | set(candidates.collect_schema().names())
+    predicate = expression(condition, columns)
+    bound_expr = expression(ast.unparse(bound), set(anchor.collect_schema().names()))
+    # Projection keeps already resolved relation payloads out of the join unless referenced.
+    fields = set(left_keys) | {"_sample_id"}
+    fields.update(name for name in predicate.meta.root_names() if not name.startswith("event__"))
+    fields.update(bound_expr.meta.root_names())
+    left = anchor.select(sorted(fields)).with_columns(bound_expr.alias("_asof_bound"))
+    if left.collect_schema()["_asof_bound"] != pl.Datetime("us") or "event__time" in right_keys:
+        return None
+    right = (
+        candidates.filter(
+            pl.all_horizontal([pl.col(key).is_not_null() for key in right_keys] + candidate_filters)
+        )
+        .sort(["event__time", "event___event_id"])
+        .unique(subset=[*right_keys, "event__time"], keep=selection, maintain_order=True)
+    )
+    matched = left.sort("_asof_bound").join_asof(
+        right,
+        left_on="_asof_bound",
+        right_on="event__time",
+        by_left=left_keys,
+        by_right=right_keys,
+        strategy="forward" if forward else "backward",
+        allow_exact_matches=op not in {ast.Gt, ast.Lt},
+        coalesce=False,
+        # Both inputs were explicitly sorted above; grouped joins cannot verify this.
+        check_sortedness=False,
+    )
+    # If the nearest event fails an opposite time bound, no later/earlier event can
+    # satisfy the interval either. The caller's left join restores an unmatched row.
+    # Polars drops right-hand grouping keys even with coalesce=False. Every
+    # surviving match has equal non-null keys, so restore the candidate payload.
+    matched = matched.with_columns(
+        pl.col(left).alias(right) for left, right in zip(left_keys, right_keys, strict=True)
+    )
+    return matched.filter(predicate)
+
+
+class _Query:
+    """Per-extraction state with no recursive closures retaining native event buffers."""
+
+    def __init__(self, cfg, events):
+        self.cfg = cfg
+        self.events = events
+        self.names = events.collect_schema().names()
+        self.roles = cfg.definitions["identifiers"]
+        self.cache = {}
+        self.building = set()
+
+    def role_columns(self, role):
+        columns = self.roles.get(role, role)
         columns = columns if isinstance(columns, list) else [columns]
-        if not columns or any(column not in names for column in columns):
+        if not columns or any(column not in self.names for column in columns):
             raise ValueError(f"Missing identifier columns for {role!r}: {columns}")
         return columns
 
-    def alias(frame, prefix):
+    def alias(self, frame, prefix):
         fields = frame.collect_schema().names()
         result = frame.select(pl.col(field).alias(f"{prefix}__{field}") for field in fields)
-        for role, raw in roles.items():
+        for role, raw in self.roles.items():
             if isinstance(raw, str) and raw in fields and role not in fields:
                 result = result.with_columns(pl.col(f"{prefix}__{raw}").alias(f"{prefix}__{role}"))
         return result
 
-    def predicate(name):
+    def predicate(self, name):
         if name == "_ANY_EVENT":
             return pl.lit(True)
-        definition = cfg.definitions["predicates"].get(name)
+        definition = self.cfg.definitions["predicates"].get(name)
         if definition is None:
             raise ValueError(f"Unknown predicate: {name!r}")
         if "expr" in definition:
@@ -240,7 +491,7 @@ def extract(cfg: RelationalTaskConfig, source: pl.LazyFrame | pl.DataFrame) -> p
             from .config import DerivedPredicateConfig
 
             derived = DerivedPredicateConfig(**definition)
-            children = [predicate(child) for child in derived.input_predicates]
+            children = [self.predicate(child) for child in derived.input_predicates]
             return pl.all_horizontal(children) if derived.is_and else pl.any_horizontal(children)
         plain_fields = set(PlainPredicateConfig.__dataclass_fields__) - {"other_cols"}
         plain = {key: value for key, value in definition.items() if key in plain_fields}
@@ -257,24 +508,24 @@ def extract(cfg: RelationalTaskConfig, source: pl.LazyFrame | pl.DataFrame) -> p
             *[column_condition(key, value) for key, value in other.items()],
         ).fill_null(False)
 
-    def event_set(name):
-        if name in cache:
-            return cache[name]
-        if name in building:
+    def event_set(self, name):
+        if name in self.cache:
+            return self.cache[name]
+        if name in self.building:
             raise ValueError(f"Cyclic event-set dependency: {name}")
-        building.add(name)
-        if name in cfg.definitions["event_sets"]:
-            spec = cfg.definitions["event_sets"][name]
-            selected = query(spec)
-            result = selected.select(pl.col(f"trigger__{field}").alias(field) for field in names)
+        self.building.add(name)
+        if name in self.cfg.definitions["event_sets"]:
+            spec = self.cfg.definitions["event_sets"][name]
+            selected = self.query(spec)
+            result = selected.select(pl.col(f"trigger__{field}").alias(field) for field in self.names)
         else:
-            result = events.filter(predicate(name))
-        building.remove(name)
+            result = self.events.filter(self.predicate(name))
+        self.building.remove(name)
         # Reused event sets are small clinical boundary tables, not the full history.
-        cache[name] = result.collect().lazy()
-        return cache[name]
+        self.cache[name] = result.collect().lazy()
+        return self.cache[name]
 
-    def query(spec):
+    def query(self, spec):
         if unknown := set(spec) - {
             "trigger",
             "relations",
@@ -285,14 +536,17 @@ def extract(cfg: RelationalTaskConfig, source: pl.LazyFrame | pl.DataFrame) -> p
             "distinct_by",
         }:
             raise ValueError(f"Unknown query keys: {sorted(unknown)}")
-        triggers = event_set(spec["trigger"])
+        triggers = self.event_set(spec["trigger"])
         if spec.get("distinct_by"):
             keys = ["subject_id", "time"]
             for role in spec["distinct_by"]:
-                keys.extend(role_columns(role))
+                keys.extend(self.role_columns(role))
             triggers = triggers.unique(subset=list(dict.fromkeys(keys)), maintain_order=True)
-        anchor = alias(triggers, "trigger").with_row_index("_sample_id")
+        anchor = self.alias(triggers, "trigger").with_row_index("_sample_id")
         anchor = anchor.with_columns(pl.col("trigger__subject_id").alias("subject_id"))
+        pending = _conjuncts(ast.parse(spec.get("include", "True"), mode="eval").body)
+        available = {"trigger"}
+        anchor, pending = _filter_available(anchor, pending, available)
         for relation, link in spec.get("relations", {}).items():
             if not relation.isidentifier() or relation in {"trigger", "event"}:
                 raise ValueError(f"Invalid relation name: {relation}")
@@ -301,11 +555,11 @@ def extract(cfg: RelationalTaskConfig, source: pl.LazyFrame | pl.DataFrame) -> p
             selection = link.get("select", "first")
             if selection not in {"first", "last"}:
                 raise ValueError("Relation select must be first or last")
-            candidates = alias(event_set(link["predicate"]), "event")
+            candidates = self.alias(self.event_set(link["predicate"]), "event")
             left_keys = ["subject_id"]
             right_keys = ["event__subject_id"]
             for role in link.get("match", []):
-                for field in role_columns(role):
+                for field in self.role_columns(role):
                     if f"event__{field}" not in right_keys:
                         left_keys.append(f"trigger__{field}")
                         right_keys.append(f"event__{field}")
@@ -337,10 +591,33 @@ def extract(cfg: RelationalTaskConfig, source: pl.LazyFrame | pl.DataFrame) -> p
                     projected, left_on=left_keys, right_on=right_keys, how="left", coalesce=False
                 ).drop("_join_subject", strict=False)
             else:
-                selected = anchor.join(
-                    candidates, left_on=left_keys, right_on=right_keys, how="inner", coalesce=False
+                temporal = _asof_relation(anchor, candidates, left_keys, right_keys, condition, selection)
+                if temporal is not None:
+                    fields = candidates.collect_schema().names()
+                    selected = temporal.select(
+                        "_sample_id",
+                        *[
+                            pl.col(field).alias(field.replace("event__", f"{relation}__", 1))
+                            for field in fields
+                        ],
+                    )
+                    anchor = anchor.join(selected, on="_sample_id", how="left")
+                    available.add(relation)
+                    anchor, pending = _filter_available(anchor, pending, available)
+                    anchor = anchor.collect().lazy()
+                    continue
+                predicate = expression(
+                    condition, set(anchor.collect_schema().names()) | set(candidates.collect_schema().names())
                 )
-                selected = selected.filter(expression(condition, set(selected.collect_schema().names())))
+                anchor_fields = set(left_keys) | {"_sample_id"}
+                anchor_fields.update(
+                    name for name in predicate.meta.root_names() if not name.startswith("event__")
+                )
+                selected = (
+                    anchor.select(sorted(anchor_fields))
+                    .join(candidates, left_on=left_keys, right_on=right_keys, how="inner", coalesce=False)
+                    .filter(predicate)
+                )
                 selected = selected.sort(["_sample_id", "event__time", "event___event_id"])
                 fields = candidates.collect_schema().names()
                 selected = selected.group_by("_sample_id").agg(
@@ -348,37 +625,15 @@ def extract(cfg: RelationalTaskConfig, source: pl.LazyFrame | pl.DataFrame) -> p
                     for field in fields
                 )
                 anchor = anchor.join(selected, on="_sample_id", how="left")
-        if "include" in spec:
+            # A relation returns at most one row per trigger. Materialize this compact
+            # table to avoid replaying all earlier relation plans in both join branches.
+            available.add(relation)
+            anchor, pending = _filter_available(anchor, pending, available)
+            anchor = anchor.collect().lazy()
+        if pending:
+            # Compile unresolved references too, so invalid queries still fail even
+            # when an earlier eligibility condition removed every trigger.
             anchor = anchor.filter(
                 expression(spec["include"], set(anchor.collect_schema().names())).fill_null(False)
             )
         return anchor
-
-    result = query(cfg.task)
-    fields = set(result.collect_schema().names())
-    output = {
-        "subject_id": pl.col("subject_id").cast(pl.Int64),
-        "index_timestamp": expression(cfg.task["index_timestamp"], fields).cast(pl.Datetime("us")),
-        "label": expression(cfg.task["label"], fields).fill_null(False).cast(pl.Boolean),
-        "trigger_event_id": pl.col("trigger___event_id").cast(pl.Int64),
-        "trigger_time": pl.col("trigger__time"),
-        "trigger_data": pl.struct(pl.col(f"trigger__{field}").alias(field) for field in names),
-    }
-    output.update({key: expression(value, fields) for key, value in cfg.task.get("output", {}).items()})
-    if set(cfg.task.get("output", {})) & {
-        "subject_id",
-        "index_timestamp",
-        "label",
-        "trigger_event_id",
-        "trigger_time",
-        "trigger_data",
-    }:
-        raise ValueError("Output cannot replace reserved label columns")
-    result = (
-        result.select(value.alias(key) for key, value in output.items())
-        .sort(["subject_id", "index_timestamp", "trigger_event_id"])
-        .collect()
-    )
-    if result["index_timestamp"].null_count():
-        raise ValueError("Prediction timestamps must not be null")
-    return result
