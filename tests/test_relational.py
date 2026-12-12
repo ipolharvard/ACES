@@ -576,3 +576,40 @@ def test_label_only_resolves_role_aliases_against_audit_schema(retain_physical):
     expected = extract(cfg, data).select("subject_id", "index_timestamp", "label")
     assert expected["label"].to_list() == [retain_physical]
     assert_frame_equal(extract(cfg, data, include_audit=False), expected)
+
+
+@pytest.mark.parametrize("audit", [True, False])
+@pytest.mark.parametrize("clock", ["trigger.time", 'trigger.time + duration("1h")', "admission.time"])
+def test_index_bounds_match_filtering_the_final_index(clock, audit):
+    from aces.relational import RelationalSource
+
+    data = frame([(1, i, code, 1, 1) for i, code in enumerate(["ED", "ADM", "ED", "ADM", "DC"])])
+    cfg = config(
+        index_timestamp=clock,
+        relations={
+            "admission": {"predicate": "adm", "where": "event.time > trigger.time"},
+            "terminal": {"predicate": "_ANY_EVENT", "select": "last"},
+        },
+        output={"terminal_code": "terminal.code"},
+    )
+    shard = RelationalSource(data)
+    expected = extract(cfg, shard, include_audit=audit)
+    start, end = START + timedelta(hours=1), START + timedelta(hours=3)
+    actual = extract(cfg, shard, include_audit=audit, index_start=start, index_end=end)
+    assert actual.equals(expected.filter(pl.col("index_timestamp").is_between(start, end, closed="left")))
+    assert shard.last_events is shard.last_events
+
+
+def test_last_event_cache_preserves_timestamp_ties_and_unrestricted_history():
+    from aces.relational import RelationalSource
+
+    data = frame([(1, 0, "ED", 1, 1), (1, 12, "ADM", 2, 1), (1, 12, "DC", 3, 1)])
+    shard = RelationalSource(data)
+    cfg = config(
+        relations={"terminal": {"predicate": "_ANY_EVENT", "select": "last"}},
+        output={"terminal_code": "terminal.code", "terminal_id": "terminal.hospitalization"},
+    )
+    result = extract(cfg, shard, index_end=START + timedelta(hours=1))
+    assert result.select("terminal_code", "terminal_id").rows() == [("DC", 3)]
+    with pytest.raises(ValueError, match="index_start"):
+        extract(cfg, shard, index_start=START, index_end=START)

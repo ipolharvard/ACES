@@ -10,6 +10,8 @@ from __future__ import annotations
 import ast
 import operator
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -156,8 +158,57 @@ class RelationalTaskConfig:
         return cls(definitions, data)
 
 
+class RelationalSource:
+    """A MEDS shard with a reusable, subject-local last-event table."""
+
+    def __init__(self, source: pl.DataFrame | pl.LazyFrame):
+        self.events = source.lazy()
+        schema = self.events.collect_schema()
+        if missing := {"subject_id", "time", "code"} - set(schema.names()):
+            raise ValueError(f"Missing MEDS columns: {sorted(missing)}")
+        if not isinstance(schema["time"], pl.Datetime):
+            raise ValueError("MEDS time must be a Datetime column")
+        timestamp = pl.col("time")
+        if schema["time"].time_zone is not None:
+            timestamp = timestamp.dt.convert_time_zone("UTC").dt.replace_time_zone(None)
+        self.events = self.events.with_row_index("_event_id").with_columns(timestamp.cast(pl.Datetime("us")))
+
+    @cached_property
+    def last_events(self) -> pl.LazyFrame:
+        events = self.events.filter(pl.col("time").is_not_null())
+        # Select the last source row at the latest timestamp, matching relation tie breaking.
+        keys = events.group_by("subject_id").agg(pl.struct("time", "_event_id").max().alias("last"))
+        return (
+            events.join(keys.select(pl.col("last").struct.field("_event_id")), on="_event_id", how="semi")
+            .collect()
+            .lazy()
+        )
+
+
+def _subject_last(link):
+    return (
+        link.get("predicate") == "_ANY_EVENT"
+        and link.get("select", "first") == "last"
+        and not link.get("match")
+        and link.get("where", "True") == "True"
+    )
+
+
+def _utc_naive(value):
+    if value is None:
+        return None
+    if not isinstance(value, datetime):
+        raise TypeError("Index bounds must be datetime values")
+    return value.astimezone(UTC).replace(tzinfo=None) if value.tzinfo is not None else value
+
+
 def extract(
-    cfg: RelationalTaskConfig, source: pl.LazyFrame | pl.DataFrame, *, include_audit: bool = True
+    cfg: RelationalTaskConfig,
+    source: pl.LazyFrame | pl.DataFrame | RelationalSource,
+    *,
+    include_audit: bool = True,
+    index_start: datetime | None = None,
+    index_end: datetime | None = None,
 ) -> pl.DataFrame:
     """Extract labels with episode identity, temporal links, and explicit censoring.
 
@@ -166,15 +217,12 @@ def extract(
     configuration. Set include_audit=False for only the three canonical label columns; the default retains the
     public audit schema and custom outputs.
     """
-    source = source.lazy()
+    index_start, index_end = _utc_naive(index_start), _utc_naive(index_end)
+    if index_start is not None and index_end is not None and index_start >= index_end:
+        raise ValueError("index_start must precede index_end")
+    shard = source if isinstance(source, RelationalSource) else RelationalSource(source)
+    source = shard.events
     schema = source.collect_schema()
-    required = {"subject_id", "time", "code"}
-    if missing := required - set(schema.names()):
-        raise ValueError(f"Missing MEDS columns: {sorted(missing)}")
-    if not isinstance(schema["time"], pl.Datetime):
-        raise ValueError("MEDS time must be a Datetime column")
-    if schema["time"].time_zone is not None:
-        source = source.with_columns(pl.col("time").dt.convert_time_zone("UTC").dt.replace_time_zone(None))
     # Project before materializing histories. Large MEDS payload columns that
     # neither predicates nor queries consume must not enter the event tables.
     fields = {"subject_id", "time", "code"}
@@ -205,11 +253,7 @@ def extract(
                 if isinstance(node, ast.Attribute):
                     raw = cfg.definitions["identifiers"].get(node.attr, node.attr)
                     fields.update(raw if isinstance(raw, list) else [raw])
-    source = (
-        source.with_row_index("_event_id")
-        .select("_event_id", *sorted(fields & set(schema.names())))
-        .with_columns(pl.col("time").cast(pl.Datetime("us")))
-    )
+    source = source.select("_event_id", *sorted(fields & set(schema.names()) - {"_event_id"}))
     if not include_audit:
         # Validate custom outputs against the complete audit schema without loading
         # their columns. They must remain valid even when the CLI only writes labels.
@@ -229,12 +273,12 @@ def extract(
         source = source.select("_event_id", *sorted(fields & set(schema.names())))
     # Retain only events consumed by reachable queries. Assign row IDs above this
     # filter so audit identity and first/last tie breaking retain source positions.
-    query = _Query(cfg, source)
+    query = _Query(cfg, source, shard)
     predicates = _required_event_predicates(cfg)
     event_filter = pl.any_horizontal([query.predicate(name) for name in predicates])
     query.events = source.filter(pl.col("time").is_not_null() & event_filter).collect().lazy()
 
-    result = query.query(cfg.task)
+    result = query.query(cfg.task, index_start=index_start, index_end=index_end)
     fields = set(result.collect_schema().names())
     output = {
         "subject_id": pl.col("subject_id").cast(pl.Int64),
@@ -327,12 +371,14 @@ def _required_event_predicates(cfg):
         spec = cfg.definitions["event_sets"][name]
         visit(spec["trigger"])
         for link in spec.get("relations", {}).values():
-            visit(link["predicate"])
+            if not _subject_last(link):
+                visit(link["predicate"])
         building.remove(name)
 
     visit(cfg.task["trigger"])
     for link in cfg.task.get("relations", {}).values():
-        visit(link["predicate"])
+        if not _subject_last(link):
+            visit(link["predicate"])
     return sorted(predicates)
 
 
@@ -457,7 +503,8 @@ def _asof_relation(anchor, candidates, left_keys, right_keys, condition, selecti
 class _Query:
     """Per-extraction state with no recursive closures retaining native event buffers."""
 
-    def __init__(self, cfg, events):
+    def __init__(self, cfg, events, shard=None):
+        self.shard = shard
         self.cfg = cfg
         self.events = events
         self.names = events.collect_schema().names()
@@ -525,7 +572,7 @@ class _Query:
         self.cache[name] = result.collect().lazy()
         return self.cache[name]
 
-    def query(self, spec):
+    def query(self, spec, *, index_start=None, index_end=None):
         if unknown := set(spec) - {
             "trigger",
             "relations",
@@ -546,7 +593,28 @@ class _Query:
         anchor = anchor.with_columns(pl.col("trigger__subject_id").alias("subject_id"))
         pending = _conjuncts(ast.parse(spec.get("include", "True"), mode="eval").body)
         available = {"trigger"}
-        anchor, pending = _filter_available(anchor, pending, available)
+        index_fields = (
+            _references(ast.parse(spec["index_timestamp"], mode="eval").body)
+            if index_start is not None or index_end is not None
+            else None
+        )
+
+        def filter_anchor(rows):
+            nonlocal pending, index_fields
+            rows, pending = _filter_available(rows, pending, available)
+            if index_fields is not None and index_fields <= available:
+                index = expression(spec["index_timestamp"], set(rows.collect_schema().names())).cast(
+                    pl.Datetime("us")
+                )
+                # Invalid null indices must still reach the result's existing validation.
+                if index_start is not None:
+                    rows = rows.filter(index.is_null() | (index >= index_start))
+                if index_end is not None:
+                    rows = rows.filter(index.is_null() | (index < index_end))
+                index_fields = None
+            return rows
+
+        anchor = filter_anchor(anchor)
         for relation, link in spec.get("relations", {}).items():
             if not relation.isidentifier() or relation in {"trigger", "event"}:
                 raise ValueError(f"Invalid relation name: {relation}")
@@ -555,6 +623,14 @@ class _Query:
             selection = link.get("select", "first")
             if selection not in {"first", "last"}:
                 raise ValueError("Relation select must be first or last")
+            if _subject_last(link):
+                last = self.alias(self.shard.last_events.select(self.names), relation)
+                anchor = anchor.join(
+                    last, left_on="subject_id", right_on=f"{relation}__subject_id", how="left", coalesce=False
+                )
+                available.add(relation)
+                anchor = filter_anchor(anchor).collect().lazy()
+                continue
             candidates = self.alias(self.event_set(link["predicate"]), "event")
             left_keys = ["subject_id"]
             right_keys = ["event__subject_id"]
@@ -603,8 +679,7 @@ class _Query:
                     )
                     anchor = anchor.join(selected, on="_sample_id", how="left")
                     available.add(relation)
-                    anchor, pending = _filter_available(anchor, pending, available)
-                    anchor = anchor.collect().lazy()
+                    anchor = filter_anchor(anchor).collect().lazy()
                     continue
                 predicate = expression(
                     condition, set(anchor.collect_schema().names()) | set(candidates.collect_schema().names())
@@ -628,8 +703,7 @@ class _Query:
             # A relation returns at most one row per trigger. Materialize this compact
             # table to avoid replaying all earlier relation plans in both join branches.
             available.add(relation)
-            anchor, pending = _filter_available(anchor, pending, available)
-            anchor = anchor.collect().lazy()
+            anchor = filter_anchor(anchor).collect().lazy()
         if pending:
             # Compile unresolved references too, so invalid queries still fail even
             # when an earlier eligibility condition removed every trigger.
